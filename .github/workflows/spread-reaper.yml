@@ -1,0 +1,81 @@
+name: Prepare SPREAD for REAPER
+on:
+  push:
+    branches: [codex/spread-reaper]
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Recover the verified six-slot Windows toolchain
+        uses: actions/download-artifact@v4
+        with:
+          name: ziddle-vst3-windows-build-tools
+          run-id: 45212061612
+          github-token: ${{ github.token }}
+          path: tools-win
+      - name: Get local processing prerequisites
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $index = Invoke-RestMethod 'https://ziglang.org/download/index.json'
+          $zig = $index.'0.16.0'.'x86_64-windows'
+          Invoke-WebRequest $zig.tarball -OutFile zig.zip
+          if ((Get-FileHash zig.zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $zig.shasum) { throw 'Zig hash mismatch' }
+          Expand-Archive zig.zip zig
+          (Get-ChildItem zig -Recurse -Filter zig.exe | Select-Object -First 1).FullName | ForEach-Object { "SPREAD_ZIG=$_" >> $env:GITHUB_ENV }
+          Invoke-WebRequest 'https://zoomcorp.com/documents/93/MS-70CDR_v2.10_Win_E.zip' -OutFile firmware.zip
+          Expand-Archive firmware.zip firmware
+          (Get-ChildItem firmware -Recurse -Filter '*.exe' | Select-Object -First 1).FullName | ForEach-Object { "SPREAD_FIRMWARE=$_" >> $env:GITHUB_ENV }
+      - name: Create desktop test kit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ziddle = (Resolve-Path tools-win/ziddle.exe).Path
+          $effect = (Resolve-Path fixtures/spread/SPREAD.ZDL).Path
+          if ((Get-FileHash $effect -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'cf6ad1d782ac241dab06df55e01045f169bad4fe93cad4e5a22545e5ac615c53') { throw 'SPREAD ZDL hash mismatch' }
+          New-Item -ItemType Directory package | Out-Null
+          & $ziddle patch new Empty.patch.zip --firmware "$env:SPREAD_FIRMWARE" --name SPREAD
+          & $ziddle plugin build Empty.patch.zip package --format vst3 --name 'Zezo MultiStomp SPREAD Test' --editable-rack --firmware "$env:SPREAD_FIRMWARE" --zig "$env:SPREAD_ZIG"
+          $bundle = Get-ChildItem package -Directory -Filter '*.vst3'
+          if ($bundle.Count -ne 1 -or -not (Get-ChildItem $bundle.FullName -Recurse -File -Filter '*.vst3')) { throw 'Missing Windows VST3 bundle' }
+          Copy-Item fixtures/spread/* package
+          Copy-Item docs/SPREAD_REAPER.md package
+      - name: Upload editable rack and SPREAD.ZDL
+        uses: actions/upload-artifact@v4
+        with:
+          name: Zezo-SPREAD-REAPER-Windows-x64
+          path: package/
+          if-no-files-found: error
+      - name: Prepare and test SPREAD through the Windows native engine
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ziddle = (Resolve-Path tools-win/ziddle.exe).Path
+          $effect = (Resolve-Path fixtures/spread/SPREAD.ZDL).Path
+          @'
+          import struct, wave
+          with wave.open("impulse.wav", "wb") as f:
+              f.setparams((1, 2, 44100, 0, "NONE", ""))
+              f.writeframes(b"\0" * 8192 + struct.pack("<h", 8192) + b"\0" * 8190)
+          '@ | python -
+          & $ziddle effect render "$effect" impulse.wav spread-native.wav --firmware "$env:SPREAD_FIRMWARE" --engine native --zig "$env:SPREAD_ZIG" --json | Tee-Object native-report.json
+          if (-not (Test-Path spread-native.wav)) { throw 'Missing rendered WAV' }
+      - name: Upload native render evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SPREAD-Windows-native-evidence
+          path: |
+            native-report.json
+            spread-native.wav
+          if-no-files-found: ignore
